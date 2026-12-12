@@ -1,0 +1,159 @@
+server:
+  port: 8084
+  shutdown: graceful
+
+spring:
+  application:
+    name: order-service
+  lifecycle:
+    timeout-per-shutdown-phase: 25s
+  threads:
+    virtual:
+      enabled: true
+
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/ecommerce}
+    username: ${DB_USER:ecommerce}
+    password: ${DB_PASSWORD:ecommerce}
+    hikari:
+      # Total DB connections = replicas x this. Keep (replicas x all services' pools) under Postgres
+      # max_connections, or put PgBouncer in front. 30 was oversized now that no connection is held
+      # across network calls (see OrderService#placeOrder).
+      maximum-pool-size: ${DB_POOL_SIZE:20}
+      minimum-idle: 5
+      connection-timeout: 3000      # fail fast (ms) instead of queueing requests behind a starved pool
+      max-lifetime: 1500000         # recycle before typical LB/DB idle cut-offs
+
+  jpa:
+    database-platform: org.hibernate.dialect.PostgreSQLDialect
+    hibernate:
+      ddl-auto: validate
+    open-in-view: false
+
+  flyway:
+    enabled: false  # inventory-service owns migrations; see its application.yml
+
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    consumer:
+      # Consumes payment-events (see PaymentEventConsumer); order-service was producer-only before.
+      group-id: order-service
+      auto-offset-reset: earliest
+      enable-auto-commit: false
+    producer:
+      acks: all
+      retries: 3
+      properties:
+        enable.idempotence: true
+        max.in.flight.requests.per.connection: 5
+
+services:
+  inventory:
+    base-url: ${INVENTORY_SERVICE_URL:http://localhost:8082}
+  product:
+    base-url: ${PRODUCT_SERVICE_URL:http://localhost:8083}
+  ai:
+    base-url: ${AI_SERVICE_URL:http://localhost:8000}
+  http:
+    connect-timeout-ms: ${HTTP_CONNECT_TIMEOUT_MS:500}
+    response-timeout-ms: ${HTTP_RESPONSE_TIMEOUT_MS:2000}
+    max-connections: ${HTTP_MAX_CONNECTIONS:200}
+    pending-acquire-timeout-ms: ${HTTP_PENDING_ACQUIRE_TIMEOUT_MS:1000}
+
+order:
+  outbox:
+    poll-interval-ms: ${OUTBOX_POLL_INTERVAL_MS:500}
+  expiry:
+    sweep-interval-ms: ${ORDER_EXPIRY_SWEEP_MS:30000}
+
+jwt:
+  secret: ${JWT_SECRET:change-this-dev-only-secret-min-32-bytes-long!}
+
+resilience4j:
+  circuitbreaker:
+    instances:
+      inventoryService:
+        sliding-window-size: 20
+        failure-rate-threshold: 50
+        wait-duration-in-open-state: 10s
+        permitted-number-of-calls-in-half-open-state: 5
+        automatic-transition-from-open-to-half-open-enabled: true
+        # A business "no" (out of stock) is a healthy response, not a downstream failure.
+        ignore-exceptions:
+          - com.platform.ecommerce.order.exception.InsufficientStockException
+          - com.platform.ecommerce.order.client.InventoryClient$InventoryConflictException
+      aiService:
+        sliding-window-size: 10
+        failure-rate-threshold: 50
+        wait-duration-in-open-state: 5s
+        permitted-number-of-calls-in-half-open-state: 3
+        automatic-transition-from-open-to-half-open-enabled: true
+  retry:
+    instances:
+      inventoryService:
+        max-attempts: 3
+        # exponential backoff with jitter: retries must not synchronise into a thundering herd
+        wait-duration: 100ms
+        enable-exponential-backoff: true
+        exponential-backoff-multiplier: 2
+        enable-randomized-wait: true
+        randomized-wait-factor: 0.5
+        ignore-exceptions:
+          - com.platform.ecommerce.order.exception.InsufficientStockException
+          - com.platform.ecommerce.order.client.InventoryClient$InventoryConflictException
+
+management:
+  endpoint:
+    health:
+      probes:
+        enabled: true
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,metrics,circuitbreakers
+  metrics:
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true
+    tags:
+      application: ${spring.application.name}
+  tracing:
+    sampling:
+      probability: ${TRACING_SAMPLE_RATE:1.0}
+  zipkin:
+    tracing:
+      endpoint: ${ZIPKIN_ENDPOINT:http://localhost:9411/api/v2/spans}
+
+logging:
+  level:
+    com.platform.ecommerce: INFO
+
+kafka:
+  topic:
+    replicas: ${KAFKA_TOPIC_REPLICAS:1}
+
+
+---
+
+spring:
+  config:
+    activate:
+      on-profile: prod
+logging:
+  level:
+    com.platform.ecommerce: WARN
+
+---
+
+spring:
+  config:
+    activate:
+      on-profile: dev
+logging:
+  level:
+    com.platform.ecommerce: DEBUG

@@ -1,0 +1,8 @@
+# Overlay for load testing:  docker compose -f docker-compose.yml -f docker-compose.loadtest.yml up -d
+# Raises the gateway's PER-CLIENT rate limits (see application.yml "loadtest" profile) so ONE k6 machine
+# - which is a single IP, hence a single rate-limit bucket - is not throttled below what the test intends to
+# exercise. Never use in production.
+services:
+  api-gateway:
+    environment:
+      SPRING_PROFILES_ACTIVE: loadtest

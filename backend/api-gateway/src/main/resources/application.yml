@@ -1,0 +1,190 @@
+server:
+  port: 8080
+
+gateway:
+  # Number of proxies in front of the gateway that WE control (ingress, cloud LB...). 0 = use the TCP
+  # peer and ignore X-Forwarded-For. See RateLimiterConfig / ClientIpResolver for why this matters.
+  trusted-proxy-hops: ${TRUSTED_PROXY_HOPS:0}
+
+spring:
+  application:
+    name: api-gateway
+
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+
+  cloud:
+    gateway:
+      globalcors:
+        corsConfigurations:
+          '[/**]':
+            allowedOrigins:
+              - "http://localhost:3000"
+            allowedMethods:
+              - GET
+              - POST
+              - PUT
+              - DELETE
+              - OPTIONS
+              - PATCH
+            allowedHeaders: "*"
+            allowCredentials: true
+      # NOTE ON SCOPE: routes below use static URIs resolved via Docker
+      # Compose / Kubernetes Service DNS names rather than Eureka service
+      # discovery. This keeps the gateway functional without standing up a
+      # separate Eureka server module. To add real service discovery, add a
+      # spring-cloud-starter-netflix-eureka-server module, register each
+      # service with spring-cloud-starter-netflix-eureka-client, and switch
+      # these URIs to `lb://user-service` etc. with
+      # spring.cloud.gateway.discovery.locator.enabled: true.
+      routes:
+        - id: user-service
+          uri: ${USER_SERVICE_URL:http://localhost:8081}
+          predicates:
+            - Path=/api/v1/auth/**
+          filters:
+            # Far stricter than the other routes: this covers /login and /register, so a large
+            # bucket here is a credential-stuffing / fake-account tool.
+            - name: RequestRateLimiter
+              args:
+                redis-rate-limiter.replenishRate: ${RL_AUTH_REPLENISH:5}
+                redis-rate-limiter.burstCapacity: ${RL_AUTH_BURST:10}
+                redis-rate-limiter.requestedTokens: 1
+                key-resolver: "#{@rateLimiterKeyResolver}"
+
+        - id: inventory-service
+          uri: ${INVENTORY_SERVICE_URL:http://localhost:8082}
+          # Only the shopper-facing reads (live stock, SSE) and the retailer stock-update write.
+          # /hold, /release, /bulk-lock, /bulk-release are deliberately UNROUTED: order-service
+          # calls those directly over internal DNS, never through this gateway, so there is no
+          # legitimate external caller for them at all.
+          predicates:
+            - Path=/api/v1/inventory/stream/**,/api/v1/inventory/stock,/api/v1/inventory/*/stock
+          filters:
+            - name: RequestRateLimiter
+              args:
+                redis-rate-limiter.replenishRate: ${RL_INVENTORY_REPLENISH:80}
+                redis-rate-limiter.burstCapacity: ${RL_INVENTORY_BURST:160}
+                redis-rate-limiter.requestedTokens: 1
+                key-resolver: "#{@rateLimiterKeyResolver}"
+            - name: CircuitBreaker
+              args:
+                name: inventoryServiceCB
+                fallbackUri: forward:/fallback/inventory
+
+        - id: product-service
+          uri: ${PRODUCT_SERVICE_URL:http://localhost:8083}
+          predicates:
+            - Path=/api/v1/products/**
+          filters:
+            - name: RequestRateLimiter
+              args:
+                redis-rate-limiter.replenishRate: ${RL_PRODUCTS_REPLENISH:200}
+                redis-rate-limiter.burstCapacity: ${RL_PRODUCTS_BURST:400}
+                key-resolver: "#{@rateLimiterKeyResolver}"
+
+        - id: order-service
+          uri: ${ORDER_SERVICE_URL:http://localhost:8084}
+          predicates:
+            - Path=/api/v1/orders/**,/api/v1/cart/**,/api/v1/bulk-orders/**
+          filters:
+            - name: RequestRateLimiter
+              args:
+                redis-rate-limiter.replenishRate: ${RL_ORDERS_REPLENISH:40}
+                redis-rate-limiter.burstCapacity: ${RL_ORDERS_BURST:80}
+                key-resolver: "#{@rateLimiterKeyResolver}"
+
+        - id: payment-service
+          uri: ${PAYMENT_SERVICE_URL:http://localhost:8085}
+          predicates:
+            - Path=/api/v1/payments/**
+          filters:
+            - name: RequestRateLimiter
+              args:
+                redis-rate-limiter.replenishRate: ${RL_PAYMENTS_REPLENISH:40}
+                redis-rate-limiter.burstCapacity: ${RL_PAYMENTS_BURST:80}
+                key-resolver: "#{@rateLimiterKeyResolver}"
+
+        - id: ai-service
+          uri: ${AI_SERVICE_URL:http://localhost:8000}
+          predicates:
+            - Path=/api/v1/recommendations/**,/api/v1/pricing/**,/api/v1/fraud/**
+          filters:
+            - name: RequestRateLimiter
+              args:
+                redis-rate-limiter.replenishRate: ${RL_AI_REPLENISH:30}
+                redis-rate-limiter.burstCapacity: ${RL_AI_BURST:60}
+                key-resolver: "#{@rateLimiterKeyResolver}"
+
+jwt:
+  secret: ${JWT_SECRET:change-this-dev-only-secret-min-32-bytes-long!}
+
+management:
+  endpoint:
+    health:
+      probes:
+        enabled: true
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,metrics,gateway
+  metrics:
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true
+    tags:
+      application: ${spring.application.name}
+  tracing:
+    sampling:
+      probability: ${TRACING_SAMPLE_RATE:1.0}
+  zipkin:
+    tracing:
+      endpoint: ${ZIPKIN_ENDPOINT:http://localhost:9411/api/v2/spans}
+
+logging:
+  level:
+    com.platform.ecommerce: INFO
+    org.springframework.cloud.gateway: INFO
+
+---
+
+spring:
+  config:
+    activate:
+      on-profile: prod
+logging:
+  level:
+    com.platform.ecommerce: WARN
+
+---
+
+spring:
+  config:
+    activate:
+      on-profile: dev
+logging:
+  level:
+    com.platform.ecommerce: DEBUG
+    org.springframework.cloud.gateway: DEBUG
+
+---
+
+# SPRING_PROFILES_ACTIVE=loadtest, for testing/k6-*.js only. Rate limits are per bucket key (per
+# IP when anonymous), so one k6 machine is ONE bucket; these raise every bucket so it is not
+# throttled below what the flash-sale scenario intends to exercise. Never set in production.
+spring:
+  config:
+    activate:
+      on-profile: loadtest
+RL_AUTH_REPLENISH: 2000
+RL_AUTH_BURST: 4000
+RL_INVENTORY_REPLENISH: 20000
+RL_INVENTORY_BURST: 40000
+RL_PRODUCTS_REPLENISH: 20000
+RL_PRODUCTS_BURST: 40000
+RL_ORDERS_REPLENISH: 20000
+RL_ORDERS_BURST: 40000
+RL_PAYMENTS_REPLENISH: 20000
+RL_PAYMENTS_BURST: 40000

@@ -1,0 +1,90 @@
+# Prometheus alert rules. Every metric used here is emitted by the services in this repo (Spring
+# Actuator/Micrometer, Hikari, Resilience4j, Spring Cloud Gateway) or by order-service's own
+# `order_outbox_pending` gauge. Thresholds are starting points: tune them against real traffic.
+groups:
+  - name: availability
+    rules:
+      - alert: ServiceDown
+        expr: up{job!="ai-service"} == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.job }} is down"
+          description: "Prometheus cannot scrape {{ $labels.instance }} for 2 minutes."
+
+      - alert: HighServerErrorRate
+        expr: |
+          sum by (job) (rate(http_server_requests_seconds_count{status=~"5.."}[5m]))
+            / sum by (job) (rate(http_server_requests_seconds_count[5m])) > 0.05
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.job }}: more than 5% of requests are failing (5xx)"
+
+      - alert: HighLatencyP99
+        # SSE streams are open for minutes by design; exclude them or they dominate the percentile.
+        expr: |
+          histogram_quantile(0.99, sum by (le, job) (
+            rate(http_server_requests_seconds_bucket{uri!~".*/stream/.*"}[5m]))) > 1
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.job }}: p99 latency above 1s for 10 minutes"
+
+  - name: capacity
+    rules:
+      - alert: DatabasePoolSaturated
+        # Requests waiting for a connection: the pool, not the database, is the bottleneck.
+        expr: hikaricp_connections_pending > 0
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.job }}: threads are waiting for a DB connection"
+          description: "Raise DB_POOL_SIZE only if Postgres has headroom (replicas x pool must stay under max_connections)."
+
+      - alert: DatabasePoolNearLimit
+        expr: hikaricp_connections_active / hikaricp_connections_max > 0.9
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.job }}: DB connection pool above 90% for 5 minutes"
+
+      - alert: JvmHeapHigh
+        expr: sum by (job, instance) (jvm_memory_used_bytes{area="heap"}) / sum by (job, instance) (jvm_memory_max_bytes{area="heap"}) > 0.9
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.job }} {{ $labels.instance }}: heap above 90% for 10 minutes"
+
+      - alert: GatewayRateLimiting
+        # Sustained 429s mean either an attack or limits that are too low for real traffic.
+        expr: sum(rate(spring_cloud_gateway_requests_seconds_count{httpStatusCode="429"}[5m])) > 20
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "The gateway has been returning 429 at more than 20/s for 10 minutes"
+
+  - name: checkout-pipeline
+    rules:
+      - alert: OutboxBacklog
+        # Orders are saved but their events are not reaching Kafka, so no payments are being created.
+        expr: order_outbox_pending > 100
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "order-service has {{ $value }} unpublished order events"
+          description: "Check Kafka health. Rows with attempts >= 10 are dead-lettered and need manual inspection."
+
+      - alert: KafkaConsumerLag
+        expr: max by (job) (kafka_consumer_fetch_manager_records_lag_max) > 1000
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.job }}: Kafka consumer is more than 1000 messages behind"
+
+      - alert: CircuitBreakerOpen
+        expr: resilience4j_circuitbreaker_state{state="open"} == 1
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "Circuit breaker {{ $labels.name }} is open in {{ $labels.job }}: a downstream service is failing"

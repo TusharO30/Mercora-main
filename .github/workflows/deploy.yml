@@ -1,0 +1,45 @@
+name: Deploy (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      environment: { required: true, type: string }
+      namespace:   { required: true, type: string }
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: ${{ inputs.environment }}
+    env:
+      KUBE_CONFIG: ${{ secrets.KUBE_CONFIG }}
+      REGISTRY: ghcr.io
+      IMAGE_NAMESPACE: ${{ github.repository_owner }}/ecommerce
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install kustomize
+        run: curl -sL https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2Fv5.4.3/kustomize_v5.4.3_linux_amd64.tar.gz | tar xz
+      - name: Pin images to this commit and set the namespace
+        working-directory: devops/k8s/base
+        run: |
+          for s in api-gateway user-service inventory-service product-service order-service payment-service frontend ai-service; do
+            ../../../kustomize edit set image ecommerce/$s=${REGISTRY}/${IMAGE_NAMESPACE}/$s:${{ github.sha }}
+          done
+          ../../../kustomize edit set namespace ${{ inputs.namespace }}
+      - name: Render (this is what would be applied)
+        run: ./kustomize build devops/k8s/base > rendered.yaml && grep -c '^kind:' rendered.yaml
+      - name: Apply and wait for rollout
+        if: env.KUBE_CONFIG != ''
+        run: |
+          mkdir -p ~/.kube && echo "$KUBE_CONFIG" | base64 -d > ~/.kube/config
+          kubectl apply -f rendered.yaml
+          for d in api-gateway user-service inventory-service product-service order-service payment-service frontend; do
+            kubectl -n ${{ inputs.namespace }} rollout status deployment/$d --timeout=300s
+          done
+      - name: Skipped (no KUBE_CONFIG secret for this environment)
+        if: env.KUBE_CONFIG == ''
+        run: |
+          echo "No KUBE_CONFIG secret configured for '${{ inputs.environment }}'. Rendered the manifests but did not apply them."

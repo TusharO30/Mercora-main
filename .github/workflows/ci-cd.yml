@@ -1,0 +1,247 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+
+# Least privilege by default; the jobs that need more ask for it explicitly.
+permissions:
+  contents: read
+
+# A newer push to the same PR/branch makes the older run pointless.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAMESPACE: ${{ github.repository_owner }}/ecommerce
+
+jobs:
+  # ---------- BACKEND: build + test each Java microservice ----------
+  backend-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [api-gateway, user-service, inventory-service, product-service, order-service, payment-service]
+    steps:
+      - uses: actions/checkout@v4
+
+      # The parent POM targets Java 21 (and the Dockerfiles run 21); building on 17 cannot work.
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+
+      - name: Build and test ${{ matrix.service }}
+        working-directory: backend
+        run: mvn -B -ntp -pl ${{ matrix.service }} -am verify
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-${{ matrix.service }}
+          path: backend/${{ matrix.service }}/target/surefire-reports/
+
+  # ---------- DATABASE + REDIS: the parts mocks cannot prove ----------
+  # Real Postgres and real Redis: every migration applies in order to an empty database and is re-runnable,
+  # the outbox relay query never hands the same row to two replicas, and the stock-hold Lua script is atomic,
+  # all-or-nothing, replay-safe, and cannot oversell under a concurrent race.
+  data-layer-checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_DB: ecommerce
+          POSTGRES_USER: ecommerce
+          POSTGRES_PASSWORD: ecommerce
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U ecommerce" --health-interval 5s --health-timeout 5s --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      PGHOST: localhost
+      PGPORT: "5432"
+      PGUSER: ecommerce
+      PGPASSWORD: ecommerce
+      PGDATABASE: ecommerce
+      REDIS_HOST: localhost
+      REDIS_PORT: "6379"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install client tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client redis-tools
+      - name: Migrations apply in order, are re-runnable, outbox locking is safe
+        run: bash testing/ci/run-migrations.sh
+      - name: Stock-hold Lua script (atomicity, all-or-nothing, replay, oversell race)
+        run: bash testing/ci/lua-hold-batch-test.sh
+
+  # ---------- CONFIG: YAML, Kubernetes manifests, workflows ----------
+  config-validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: |
+          pip install pyyaml
+          curl -sL https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2Fv5.4.3/kustomize_v5.4.3_linux_amd64.tar.gz | tar xz
+          curl -sL https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz | tar xz
+          curl -sL https://github.com/rhysd/actionlint/releases/download/v1.7.1/actionlint_1.7.1_linux_amd64.tar.gz | tar xz actionlint
+      # Spring Boot REFUSES to start on a YAML file with a duplicate key, and most YAML parsers silently
+      # keep the last one - so an ordinary "does it parse" check passes files that crash the service.
+      - name: Strict YAML (rejects duplicate keys)
+        run: python3 testing/ci/yamlstrict.py $(find . \( -name '*.yml' -o -name '*.yaml' \) -not -path '*/node_modules/*' -not -path '*/target/*')
+      - name: Render and validate Kubernetes manifests (strict, real API schemas)
+        run: ./kustomize build devops/k8s/base | ./kubeconform -strict -summary -kubernetes-version 1.29.0
+      - name: Lint GitHub workflows
+        run: ./actionlint .github/workflows/*.yml
+
+  # ---------- FRONTEND: lint + build + type-check ----------
+  frontend-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package.json
+      - name: Install dependencies
+        working-directory: frontend
+        run: npm install
+      - name: Lint
+        working-directory: frontend
+        run: npm run lint
+      - name: Build
+        working-directory: frontend
+        run: npm run build
+
+  # ---------- AI SERVICE: pytest ----------
+  ai-service-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: ai-service/requirements.txt
+      - name: Install dependencies
+        working-directory: ai-service
+        run: pip install -r requirements.txt
+      - name: Run tests
+        working-directory: ai-service
+        run: pytest tests/ -v
+
+  # ---------- SECURITY: known-vulnerable dependencies + misconfiguration ----------
+  security-scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Scan dependencies and IaC (fail on fixable CRITICAL only)
+        uses: aquasecurity/trivy-action@0.24.0
+        with:
+          scan-type: fs
+          scanners: vuln,misconfig
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+  # ---------- BUILD & PUSH IMAGES ----------
+  # main AND develop: the dev deploy needs images for the commit it deploys (it had none before).
+  # Tagged ONLY with the commit SHA - a mutable ":latest" is how "what is running?" becomes unanswerable.
+  build-and-push:
+    if: (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop') && github.event_name == 'push'
+    needs: [backend-test, data-layer-checks, config-validate, frontend-test, ai-service-test, security-scan]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { service: api-gateway,       context: backend,    dockerfile: backend/api-gateway/Dockerfile }
+          - { service: user-service,      context: backend,    dockerfile: backend/user-service/Dockerfile }
+          - { service: inventory-service, context: backend,    dockerfile: backend/inventory-service/Dockerfile }
+          - { service: product-service,   context: backend,    dockerfile: backend/product-service/Dockerfile }
+          - { service: order-service,     context: backend,    dockerfile: backend/order-service/Dockerfile }
+          - { service: payment-service,   context: backend,    dockerfile: backend/payment-service/Dockerfile }
+          - { service: frontend,          context: frontend,   dockerfile: frontend/Dockerfile }
+          - { service: ai-service,        context: ai-service, dockerfile: ai-service/Dockerfile }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push ${{ matrix.service }}
+        uses: docker/build-push-action@v5
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          push: true
+          tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/${{ matrix.service }}:${{ github.sha }}
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+      - name: Scan built container image for CRITICAL CVEs
+        uses: aquasecurity/trivy-action@0.24.0
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/${{ matrix.service }}:${{ github.sha }}
+          scan-type: image
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "0"
+
+  # ---------- DEPLOY: dev (auto), staging (auto), prod (manual approval) ----------
+  # Each job needs a base64 kubeconfig in the environment's KUBE_CONFIG secret; without it the step is
+  # skipped (and says so) rather than failing the pipeline. Manifests are applied with `kubectl apply -k`
+  # after pinning every image to THIS commit's SHA. NOTE: the Ingress hosts in devops/k8s/base are
+  # production hosts - give dev/staging their own kustomize overlay before enabling them for real.
+  deploy-dev:
+    if: github.ref == 'refs/heads/develop' && github.event_name == 'push'
+    needs: build-and-push
+    uses: ./.github/workflows/deploy.yml
+    with:
+      environment: dev
+      namespace: ecommerce-dev
+    secrets: inherit
+
+  deploy-staging:
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    needs: build-and-push
+    uses: ./.github/workflows/deploy.yml
+    with:
+      environment: staging
+      namespace: ecommerce-staging
+    secrets: inherit
+
+  deploy-prod:
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    needs: deploy-staging
+    uses: ./.github/workflows/deploy.yml
+    with:
+      environment: production   # protect with required reviewers in GitHub Environments
+      namespace: ecommerce
+    secrets: inherit

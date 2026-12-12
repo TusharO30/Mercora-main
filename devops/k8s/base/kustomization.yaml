@@ -1,0 +1,40 @@
+# Apply with:  kubectl apply -k devops/k8s/base      (NOT `kubectl apply -f`: it cannot read this file)
+# CI sets the real tag first:  kustomize edit set image ecommerce/order-service=ecommerce/order-service:<git-sha> ...
+# The placeholder tag below is deliberate: an un-pinned deploy fails loudly (ImagePullBackOff) instead of
+# silently running whatever ":latest" happens to be. secrets.yaml is intentionally NOT listed - create it
+# out-of-band (see its header) so credentials never live in git.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- namespace.yaml
+- configmap.yaml
+- redis-cache.yaml
+- api-gateway.yaml
+- user-service.yaml
+- inventory-service.yaml
+- product-service.yaml
+- order-service.yaml
+- payment-service.yaml
+- frontend.yaml
+- ai-service.yaml
+- ingress.yaml
+- ingress-sse.yaml
+- pdb.yaml
+- networkpolicy.yaml
+images:
+- name: ecommerce/api-gateway
+  newTag: REPLACE_WITH_GIT_SHA
+- name: ecommerce/user-service
+  newTag: REPLACE_WITH_GIT_SHA
+- name: ecommerce/inventory-service
+  newTag: REPLACE_WITH_GIT_SHA
+- name: ecommerce/product-service
+  newTag: REPLACE_WITH_GIT_SHA
+- name: ecommerce/order-service
+  newTag: REPLACE_WITH_GIT_SHA
+- name: ecommerce/payment-service
+  newTag: REPLACE_WITH_GIT_SHA
+- name: ecommerce/frontend
+  newTag: REPLACE_WITH_GIT_SHA
+- name: ecommerce/ai-service
+  newTag: REPLACE_WITH_GIT_SHA
